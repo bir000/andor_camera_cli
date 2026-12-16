@@ -1,0 +1,23 @@
+# Local agent transcripts
+/.agent-shell/
+
+# Vendor SDK
+/andor-sdk3-*/
+
+# Camera output and partial writes
+/captures/
+*.fits
+*.fits.part
+*.pgm
+*.pgm.part
+
+# Python environments and caches
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+# Local configuration and OS metadata
+.env
+*:Zone.Identifier
+.DS_Store
