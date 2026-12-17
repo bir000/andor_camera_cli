@@ -68,6 +68,35 @@ Without hardware timestamps, sequential file numbers alone cannot detect gaps.
 Run `--header-guide` for field definitions and
 `python show.py path/to/frame_000001.fits` to view a frame.
 
+## Nightly capture with cron
+
+The [example user crontab](nightly.crontab) starts a fresh capture every
+hour from 16:00 through 07:00 local time. The last run finishes before
+08:00. Each run captures for 59 minutes and 30 seconds, leaving about
+30 seconds for setup and cleanup. If capture crashes, cron tries again
+at the next scheduled hour. Each run gets its own UTC output directory.
+
+At 2048 × 2048, the example's five-second cadence uses about 96 GB per
+night. Allow for the 5 GB reserve and plan storage for successive nights.
+The job never deletes earlier captures.
+
+1. On the camera computer, use the account that can run `capture.py`.
+   Verify that cron is running and both `/usr/bin/flock` and GNU
+   `/usr/bin/timeout` are installed.
+2. Check the project path, camera serial, exposure, gain, interval and
+   output location in `nightly.crontab`. Try the command after the five
+   schedule fields in a terminal with `--duration 15` for a short test.
+3. Run `crontab -e` and add the adjusted job as **one line**, replacing
+   any previous nightly capture entry. Keep unrelated jobs intact.
+   Run `crontab -l` to check the installed schedule.
+
+The job uses the project virtual environment directly. It skips a second
+launch while the first holds the lock. If a process stalls, `timeout`
+requests a graceful stop after 59 minutes and 40 seconds and forces it
+to exit 10 seconds later if necessary. Close live view before the scheduled
+start and leave the computer awake. Check `data/cron-YYYY-MM-DD.log` for
+startup errors and the usual UTC run directories for FITS files.
+
 ## Live view for focusing
 
 From a graphical desktop, install the optional OpenCV package in the same
