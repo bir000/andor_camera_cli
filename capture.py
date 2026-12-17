@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import contextmanager, ExitStack
+from copy import copy
 import logging
 import re
 import shutil
@@ -153,18 +154,35 @@ def cooling(cam, target):
 
 
 @contextmanager
-def acquiring(cam, buffers):
+def acquiring(cam, buffers, frame_number=1):
+    phase = 'queue'
     try:
         for _ in range(buffers):
             cam.queue_buffer(cam.ImageSizeBytes)
-        started = time.monotonic()
+        phase = 'start'
+        start_time = time.monotonic()
         cam.AcquisitionStart()
-        yield started
-    finally:
+        phase = 'acquire'
+        yield start_time
+        phase = 'stop'
+        cam.AcquisitionStop()
+    except BaseException as error:
+        if phase == 'start':
+            logging.error('AcquisitionStart failed at frame %d: %s', frame_number, error)
+        # A failed command may have reached the camera before communication
+        # broke. Check its state before issuing another command.
         try:
-            cam.AcquisitionStop()
-        finally:
+            if phase == 'acquire' or (phase == 'start' and getattr(cam, 'CameraAcquiring', False)):
+                cam.AcquisitionStop()
+        except Exception as exc:
+            logging.warning('Camera stop cleanup also failed: %s', exc)
+        try:
             cam.flush()
+        except Exception as exc:
+            logging.warning('Buffer cleanup also failed: %s', exc)
+        raise
+    else:
+        cam.flush()
 
 
 def optional_feature(cam, name):
@@ -212,8 +230,8 @@ def configure(cam, a):
     if a.min_exposure > a.max_exposure:
         raise ValueError('configured exposure range does not overlap camera limits')
     if not a.min_exposure <= a.exposure <= a.max_exposure:
-        raise ValueError(f'initial exposure must be within {a.min_exposure:g}–{a.max_exposure:g} ms')
-    logging.info('Effective exposure range %g–%g ms', a.min_exposure, a.max_exposure)
+        raise ValueError(f'initial exposure must be within {a.min_exposure:g}-{a.max_exposure:g} ms')
+    logging.info('Effective exposure range %g-%g ms', a.min_exposure, a.max_exposure)
     cam.ExposureTime = a.exposure / 1000
     if a.mode == 'continuous':
         fps = 1000 / a.interval
@@ -271,64 +289,133 @@ def camera_timestamps(cam):
         yield frequency
 
 
-def capture(cam, a, directory, stop):
+RETRY_DELAYS = (1, 2, 5)
+
+
+class CameraUnavailable(ValueError):
+    """The requested serial is absent or busy during device discovery."""
+
+
+@contextmanager
+def camera_session(sdk, settings):
+    with selected_camera(sdk, settings) as cam:
+        configure(cam, settings)
+        with cooling(cam, settings.cooler), camera_timestamps(cam) as frequency:
+            metadata = dict(INSTRUME=cam.CameraModel, SERIAL=str(cam.SerialNumber),
+                            BITDEPTH=(bit_depth(cam), 'Camera bits per pixel'),
+                            PIXFMT=cam.PixelEncoding,
+                            INTERVAL=(settings.interval / 1000, 'Requested cadence in seconds'),
+                            GAINMODE=getattr(cam, 'SimplePreAmpGainControl', 'unavailable'),
+                            ACQMODE=settings.mode, AUTOEXP=settings.auto)
+            yield cam, frequency, metadata, cam.ImageSizeBytes
+
+
+def close_for_recovery(stack):
+    """A disconnected camera may also fail to stop, flush or restore settings."""
+    try:
+        stack.close()
+    except Exception as exc:
+        logging.warning('Camera cleanup during recovery failed: %s', exc)
+
+
+def read_frame(cam, settings, stream, number, restart, frequency, deadline, poll):
+    continuous = settings.mode == 'continuous'
+    next_due = None
+    with ExitStack() as single:
+        if continuous:
+            if restart:
+                stream.enter_context(acquiring(cam, 4, number))
+        else:
+            if number > 1 and settings.auto:
+                cam.ExposureTime = settings.exposure / 1000
+            started = single.enter_context(acquiring(cam, 1, number))
+            next_due = started + settings.interval / 1000
+        actual = float(cam.ExposureTime)
+        timeout_ms = math.ceil(actual * 1000 + (settings.interval if continuous else 0) + 10000)
+        acq = wait_for_frame(cam, timeout_ms, deadline, poll)
+        if acq is None:
+            return None
+        received = utc_now().removesuffix('+00:00')
+        pixels = acq.image.copy()
+        ticks = acq.metadata.timestamp if frequency else None
+        if continuous:
+            cam.queue_buffer(cam.ImageSizeBytes)
+    return pixels, actual, received, ticks, optional_feature(cam, 'SensorTemperature'), next_due
+
+
+def capture(sdk, a, directory, stop):
+    # Run state outlives both the acquisition buffers and the camera handle.
+    settings = copy(a)
     continuous = a.mode == 'continuous'
-    exposure = a.exposure
-    depth = bit_depth(cam)
-    ceiling = min(65532, (1 << depth) - 1)
-    metadata = dict(INSTRUME=cam.CameraModel, SERIAL=str(cam.SerialNumber),
-                    BITDEPTH=(depth, 'Camera bits per pixel'),
-                    PIXFMT=cam.PixelEncoding, INTERVAL=(a.interval / 1000, 'Requested cadence in seconds'),
-                    GAINMODE=getattr(cam, 'SimplePreAmpGainControl', 'unavailable'),
-                    ACQMODE=a.mode, AUTOEXP=a.auto)
-    count = 0
+    count = retries = 0
     previous_ticks = None
-    with ExitStack() as stream:
+    with ExitStack() as run, ExitStack() as device, ExitStack() as stream:
         preview = None
         if a.live:
             from preview import LiveView
-            preview = stream.enter_context(LiveView())
-        frequency = stream.enter_context(camera_timestamps(cam))
-        if not preview:
-            required = a.reserve_gb * 1e9 + 2 * cam.ImageSizeBytes + 16384
+            preview = run.enter_context(LiveView())
+        poll = preview.poll if preview else None
+        cam, frequency, metadata, image_size = device.enter_context(camera_session(sdk, settings))
+        # Pin the observed identity and gain rather than relying on SDK index order.
+        settings.serial = metadata['SERIAL']
+        if metadata['GAINMODE'] != 'unavailable':
+            settings.gain = metadata['GAINMODE']
         due = time.monotonic()
         deadline = due + (a.duration or math.inf)
-        poll = preview.poll if preview else None
         while not stop.is_set() and (a.frames is None or count < a.frames):
             if not continuous:
                 stop.wait(max(0, min(due, deadline) - time.monotonic()), poll)
             if stop.is_set() or time.monotonic() >= deadline:
                 break
-            if not preview and shutil.disk_usage(directory).free < required:
-                raise RuntimeError('disk reserve reached')
-            if continuous and not count:
-                stream.enter_context(acquiring(cam, 4))
-            with ExitStack() as single:
-                if not continuous:
-                    if count and a.auto:
-                        cam.ExposureTime = exposure / 1000
-                    started = single.enter_context(acquiring(cam, 1))
-                    due = started + a.interval / 1000
-                actual = float(cam.ExposureTime)
-                timeout_ms = math.ceil(actual * 1000 + (a.interval if continuous else 0) + 10000)
-                acq = wait_for_frame(cam, timeout_ms, deadline, poll)
-                if acq is None:
-                    break
-                received = utc_now().removesuffix('+00:00')
-                pixels = acq.image.copy()
-                if frequency:
-                    ticks = acq.metadata.timestamp
-                    metadata.update(CAMTICKS=ticks, TICKFREQ=frequency)
-                    if continuous and previous_ticks is not None:
-                        gap_ms = (ticks - previous_ticks) * 1000 / frequency
-                        if gap_ms <= 0 or gap_ms > 1.5 * a.interval:
-                            logging.warning('Camera timestamp gap before frame %d: %g ms (expected %d ms)',
-                                            count + 1, gap_ms, a.interval)
-                    previous_ticks = ticks
-                if continuous:
-                    cam.queue_buffer(cam.ImageSizeBytes)
-            temperature = optional_feature(cam, 'SensorTemperature')
+            if not preview:
+                free = shutil.disk_usage(directory).free
+                if free < a.reserve_gb * 1e9 + 2 * image_size + 16384:
+                    raise RuntimeError('disk reserve reached')
+            try:
+                if cam is None:
+                    cam, frequency, metadata, image_size = device.enter_context(camera_session(sdk, settings))
+                    if stop.is_set() or time.monotonic() >= deadline:
+                        break
+                result = read_frame(cam, settings, stream, count + 1, count == 0 or retries > 0,
+                                    frequency, deadline, poll)
+            except Exception as exc:
+                # SDK3 AT_ERR_TIMEDOUT / AT_ERR_COMM. Only camera operations are retried.
+                transient = (isinstance(exc, (TimeoutError, CameraUnavailable))
+                             or getattr(exc, 'err_code', None) in (13, 17))
+                if not transient:
+                    raise
+                if retries == len(RETRY_DELAYS):
+                    logging.error('Camera recovery exhausted after %d attempts at frame %d: %s',
+                                  retries, count + 1, exc)
+                    raise
+                delay = RETRY_DELAYS[retries]
+                retries += 1
+                logging.warning('Frame %d interrupted: %s. Recovery %d/%d in %ds: %s',
+                                count + 1, exc, retries, len(RETRY_DELAYS), delay,
+                                'restart acquisition' if retries == 1 else f'reopen {settings.serial}')
+                close_for_recovery(stream)
+                previous_ticks = None
+                if retries > 1:
+                    close_for_recovery(device)
+                    cam = None
+                stop.wait(max(0, min(delay, deadline - time.monotonic())), poll)
+                continue
+            if result is None:
+                break
+            pixels, actual, received, ticks, temperature, due = result
             count += 1
+            if retries:
+                logging.info('Camera %s recovered at frame %d after %d attempt(s)', settings.serial, count, retries)
+                retries = 0
+            if ticks is not None:
+                metadata.update(CAMTICKS=ticks, TICKFREQ=frequency)
+                if continuous and previous_ticks is not None:
+                    gap_ms = (ticks - previous_ticks) * 1000 / frequency
+                    if gap_ms <= 0 or gap_ms > 1.5 * a.interval:
+                        logging.warning('Camera timestamp gap before frame %d: %g ms (expected %d ms)',
+                                        count, gap_ms, a.interval)
+                previous_ticks = ticks
+            depth = metadata['BITDEPTH'][0]
             if preview:
                 preview.show(pixels, actual, depth, temperature)
                 if not preview.poll():
@@ -343,7 +430,8 @@ def capture(cam, a, directory, stop):
                 write_fits(path, pixels, frame)
                 logging.info('Saved %s (%.6g ms)', path, actual * 1000)
             if a.auto:
-                exposure = adjust(a, pixels, actual * 1000, ceiling)
+                ceiling = min(65532, (1 << depth) - 1)
+                settings.exposure = adjust(settings, pixels, actual * 1000, ceiling)
 
 
 class StopRequest:
@@ -387,7 +475,7 @@ def selected_camera(sdk, a):
             logging.info('Camera %d: %s, serial=%s', index, cam.CameraModel, serial)
             yield cam
             return
-    raise ValueError(f'No available camera with serial {a.serial!r}. Check --list.')
+    raise CameraUnavailable(f'No available camera with serial {a.serial!r}. Check --list.')
 
 
 def main():
@@ -418,10 +506,7 @@ def main():
         signal.signal(sig, stop.request)
     logging.info('Output %s, mode %s', directory or 'live preview only', a.mode)
     try:
-        with selected_camera(sdk, a) as cam:
-            configure(cam, a)
-            with cooling(cam, a.cooler):
-                capture(cam, a, directory, stop)
+        capture(sdk, a, directory, stop)
     except Exception:
         logging.exception('Acquisition failed')
         sys.exit(1)

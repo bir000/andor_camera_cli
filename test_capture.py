@@ -1,5 +1,5 @@
 """Run with: python -m unittest -v test_capture"""
-from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from contextlib import ExitStack, nullcontext, contextmanager, redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 import signal
@@ -12,7 +12,7 @@ from unittest.mock import patch
 import numpy as np
 from astropy.io import fits
 
-from capture import (StopRequest, adjust, arguments, capture, configure, cooling,
+from capture import (StopRequest, adjust, arguments, capture, cooling,
                      main, selected_camera, write_fits)
 from preview import LiveView, crop_bounds, grayscale
 
@@ -311,6 +311,7 @@ class CaptureTests(unittest.TestCase):
         self.directory = Path(tmp.name)
         self.clock = FakeClock()
         self.cam = FakeCamera(self.clock)
+        self.sdk = SimpleNamespace(DeviceCount=1, GetCamera=lambda index: nullcontext(self.cam))
         self.stop = StopRequest()
         stack = ExitStack()
         self.addCleanup(stack.close)
@@ -320,8 +321,7 @@ class CaptureTests(unittest.TestCase):
 
     def acquire(self, command):
         args = arguments(command.split())
-        configure(self.cam, args)
-        capture(self.cam, args, self.directory, self.stop)
+        capture(self.sdk, args, self.directory, self.stop)
 
     def frames(self):
         return sorted(self.directory.glob('frame_*.fits'))
@@ -408,7 +408,7 @@ class CaptureTests(unittest.TestCase):
         with patch.object(self.cam, 'wait_buffer', side_effect=expire):
             self.acquire('10 keep 250 --duration 0.125 --frames 1')
             self.assertEqual(self.clock.now, 0.125)
-            with self.assertRaisesRegex(RuntimeError, 'AT_ERR_TIMEDOUT'):
+            with self.assertLogs(level='WARNING'), self.assertRaisesRegex(RuntimeError, 'AT_ERR_TIMEDOUT'):
                 self.acquire('10 keep 250 --duration 60 --frames 1')
 
     def test_late_frame_returned_by_sdk_is_discarded(self):
@@ -468,15 +468,166 @@ class CaptureTests(unittest.TestCase):
         self.assertFalse(self.cam.MetadataEnable)
         self.assertNotIn('CAMTICKS', fits.getheader(self.frames()[0]))
 
-    def test_wait_failure_stops_and_flushes_in_both_modes(self):
+    def test_live_auto_failed_start_flushes_without_stop_and_reports_frame(self):
+        start = self.cam.AcquisitionStart
+        failure = RuntimeError('17 (AT_ERR_COMM)')
+
+        def fail_second_start():
+            if self.cam.starts:
+                raise failure
+            start()
+
+        self.cam.CameraAcquiring = False
+        with patch('preview.LiveView') as window, \
+                patch.object(self.cam, 'AcquisitionStart', side_effect=fail_second_start), \
+                self.assertLogs(level='ERROR') as logs, self.assertRaises(RuntimeError) as caught:
+            self.acquire('10 keep 250 --live --auto --frames 2')
+        self.assertIs(caught.exception, failure)
+        self.assertIn('frame 2', logs.output[0])
+        self.assertEqual(self.cam.cleanup, ['stop', 'flush', 'flush'])
+        self.assertEqual(self.cam.buffers, 0)
+        window.return_value.__exit__.assert_called_once()
+
+    def test_partial_start_cleanup_cannot_replace_communication_error(self):
+        failure = RuntimeError('17 (AT_ERR_COMM)')
+        self.cam.CameraAcquiring = True
+        with patch.object(self.cam, 'AcquisitionStart', side_effect=failure), \
+                patch.object(self.cam, 'AcquisitionStop', side_effect=RuntimeError('5 (AT_ERR_NOTWRITABLE)')) as stop, \
+                patch.object(self.cam, 'flush', side_effect=RuntimeError('flush failed')) as flush, \
+                self.assertLogs(level='WARNING') as logs, self.assertRaises(RuntimeError) as caught:
+            self.acquire('10 keep 250 --frames 1')
+        self.assertIs(caught.exception, failure)
+        stop.assert_called_once()
+        flush.assert_called_once()
+        self.assertIn('AT_ERR_NOTWRITABLE', ' '.join(logs.output))
+        self.assertIn('flush failed', ' '.join(logs.output))
+
+    def test_persistent_timeout_is_bounded_and_flushes_every_attempt(self):
         for mode in ('continuous', 'scheduled'):
-            with self.subTest(mode=mode):
+            with self.subTest(mode=mode), self.assertLogs(level='WARNING') as logs:
                 self.cam.cleanup.clear()
+                self.cam.starts.clear()
+                self.clock.now = 0
                 with patch.object(self.cam, 'wait_buffer', side_effect=TimeoutError('SDK timeout')):
                     with self.assertRaisesRegex(TimeoutError, 'SDK timeout'):
                         self.acquire(f'10 keep 250 --frames 1 --mode {mode}')
-                self.assertEqual(self.cam.cleanup, ['stop', 'flush'])
+                self.assertEqual(self.cam.starts, [0, 1, 3, 8])
+                self.assertEqual(self.cam.cleanup, ['stop', 'flush'] * 4)
+                self.assertIn('exhausted', logs.output[-1])
                 self.assertEqual(self.frames(), [])
+
+    def test_live_auto_recovers_failed_start_without_recreating_window(self):
+        start = self.cam.AcquisitionStart
+        error = RuntimeError('AT_ERR_COMM')
+        error.err_code = 17
+        attempts = []
+
+        def intermittent_start():
+            attempts.append(self.clock.now)
+            if len(attempts) in (2, 4):
+                raise error
+            start()
+
+        with patch.object(self.cam, 'AcquisitionStart', side_effect=intermittent_start), \
+                patch('preview.LiveView') as window, self.assertLogs(level='INFO') as logs:
+            self.acquire('10 keep 250 --live --auto --frames 3')
+            window.assert_called_once()
+            self.assertEqual(window.return_value.__enter__.return_value.show.call_count, 3)
+        self.assertEqual(attempts, [0, .25, 1.25, 1.5, 2.5])
+        self.assertEqual(self.cam.exposures, [.01, .0125, .015625])
+        self.assertEqual(sum('recovered at frame' in msg for msg in logs.output), 2)
+        self.assertEqual(self.frames(), [])
+
+    def test_restart_continuous_stream_keeps_file_sequence(self):
+        wait = self.cam.wait_buffer
+        calls = []
+
+        def interrupted(timeout):
+            calls.append(timeout)
+            if len(calls) == 2:
+                raise TimeoutError('buffer stalled')
+            return wait(timeout)
+
+        with patch.object(self.cam, 'wait_buffer', side_effect=interrupted), self.assertLogs(level='WARNING'):
+            self.acquire('10 keep 250 --frames 3')
+        self.assertEqual(len(self.cam.starts), 2)
+        self.assertEqual(self.cam.cleanup, ['stop', 'flush'] * 2)
+        self.assertEqual([fits.getheader(path)['FRAMENO'] for path in self.frames()], [1, 2, 3])
+        self.assertEqual([fits.getdata(path)[0, 0] for path in self.frames()], [1, 2, 3])
+
+    def test_reopen_original_serial_after_reordering_preserves_gain_exposure_and_cooling(self):
+        replacement = FakeCamera(self.clock)
+        other = FakeCamera(self.clock)
+        other.SerialNumber = 'OTHER'
+        for cam in (self.cam, replacement):
+            cam.SensorCooling = False
+            cam.TargetSensorTemperature = 5
+            cam.available_options_SimplePreAmpGainControl = ['low', 'high']
+        self.cam.SimplePreAmpGainControl = 'high'
+        replacement.SimplePreAmpGainControl = 'low'
+        closed = []
+
+        @contextmanager
+        def open_camera(index):
+            cam = (other, replacement)[index] if closed else self.cam
+            try:
+                yield cam
+            finally:
+                self.assertFalse(cam.running)
+                closed.append(cam)
+
+        wait = self.cam.wait_buffer
+        def disconnect(timeout):
+            if self.cam.exposures:
+                error = RuntimeError('AT_ERR_COMM')
+                error.err_code = 17
+                raise error
+            return wait(timeout)
+
+        self.sdk = SimpleNamespace(DeviceCount=2, GetCamera=open_camera)
+        with patch.object(self.cam, 'wait_buffer', side_effect=disconnect), self.assertLogs(level='WARNING'):
+            self.acquire('10 keep 250 --auto --frames 2 --cooler -10')
+        self.assertEqual(closed, [self.cam, other, replacement])
+        self.assertEqual(other.starts, [])
+        self.assertEqual(replacement.exposures, [.0125])
+        self.assertEqual(replacement.SimplePreAmpGainControl, 'high')
+        for cam in (self.cam, replacement):
+            self.assertFalse(cam.SensorCooling)
+            self.assertEqual(cam.TargetSensorTemperature, 5)
+        headers = [fits.getheader(path) for path in self.frames()]
+        self.assertEqual([h['EXPTIME'] for h in headers], [.01, .0125])
+        self.assertEqual([h['SERIAL'] for h in headers], ['TEST-1'] * 2)
+
+    def test_missing_serial_after_disconnect_never_uses_different_device(self):
+        other = FakeCamera(self.clock)
+        other.SerialNumber = 'OTHER'
+        with patch.object(self.sdk, 'GetCamera', side_effect=[nullcontext(self.cam), nullcontext(other),
+                                                              nullcontext(other)]), \
+                patch.object(self.cam, 'wait_buffer', side_effect=TimeoutError()), \
+                self.assertLogs(level='WARNING'), self.assertRaisesRegex(ValueError, 'TEST-1'):
+            self.acquire('10 keep 250 --frames 1')
+        self.assertEqual(other.starts, [])
+        self.assertEqual(self.clock.now, 8)
+
+    def test_deadline_and_preview_quit_cancel_retry_delay(self):
+        with patch.object(self.cam, 'wait_buffer', side_effect=TimeoutError()), self.assertLogs(level='WARNING'):
+            self.acquire('10 keep 250 --duration 0.4')
+            self.assertEqual(self.clock.now, 0.4)
+            self.assertEqual(self.cam.starts, [0])
+            with patch('preview.LiveView') as window:
+                window.return_value.__enter__.return_value.poll.return_value = False
+                error = RuntimeError('AT_ERR_COMM')
+                error.err_code = 17
+                self.cam.wait_buffer.side_effect = error
+                self.acquire('10 keep 250 --live --frames 1')
+            self.assertEqual(self.clock.now, 0.4)
+            self.assertEqual(len(self.cam.starts), 2)
+
+    def test_disk_timeout_is_never_retried(self):
+        with patch('capture.write_fits', side_effect=TimeoutError('storage timeout')), \
+                self.assertRaisesRegex(TimeoutError, 'storage timeout'):
+            self.acquire('10 keep 250 --frames 2')
+        self.assertEqual(self.cam.starts, [0])
 
     def test_flush_even_if_stop_fails(self):
         with patch.object(self.cam, 'AcquisitionStop', side_effect=RuntimeError('stop failed')):

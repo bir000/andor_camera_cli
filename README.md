@@ -68,6 +68,26 @@ Without hardware timestamps, sequential file numbers alone cannot detect gaps.
 Run `--header-guide` for field definitions and
 `python show.py path/to/frame_000001.fits` to view a frame.
 
+## Automatic recovery
+
+Recording and live view automatically retry SDK communication failures
+(`AT_ERR_COMM`) and buffer timeouts (`AT_ERR_TIMEDOUT`) during capture.
+No extra flags are needed. The first retry restarts acquisition after
+1 second. If that fails, the next two retries reopen the camera after
+2 and 5 seconds respectively. Reopening uses the original serial even if
+you initially selected an index. It reapplies the current exposure, gain
+when available, and requested cooling settings.
+
+Each successful frame resets the retry count. Recovery keeps the same
+preview window or recording directory, frame numbering and duration
+deadline. Missed exposures leave a gap in time. Check the log for
+interruptions, retry attempts and successful recovery.
+
+If all three retries fail, capture exits with an error. Initial camera
+selection, invalid settings and storage failures still fail immediately.
+An SDK call that never returns or a process crash requires an external
+restart, such as the hourly cron job below.
+
 ## Nightly capture with cron
 
 The [example user crontab](nightly.crontab) starts a fresh capture every
