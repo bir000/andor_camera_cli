@@ -2,4 +2,4 @@
 # serial and capture settings for your camera before enabling this job.
 # Start hourly at 16:00 through 07:00 local time. Finish before 08:00.
 # Allow 30 seconds per hour for camera setup and cleanup. Bound stalled runs too.
-0 0-7,16-23 * * * cd "$HOME/git-repos/andor_kamera" && mkdir -p data && /usr/bin/flock -n data/nightly.lock /usr/bin/timeout -k 10s 3580s .venv/bin/python capture.py 100 keep 5000 --serial VSC-05869 --duration 3570 --output data --reserve-gb 5 >>"data/cron-$(date -I).log" 2>&1
+0 0-7,16-23 * * * cd "$HOME/andor_camera_cli" && mkdir -p data && /usr/bin/flock -n data/nightly.lock /usr/bin/timeout -k 10s 3580s .venv/bin/python capture.py 100 keep 5000 --serial VSC-05869 --duration 3570 --output data --reserve-gb 5 >>"data/cron-$(date -I).log" 2>&1
