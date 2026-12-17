@@ -96,6 +96,12 @@ hour from 16:00 through 07:00 local time. The last run finishes before
 30 seconds for setup and cleanup. If capture crashes, cron tries again
 at the next scheduled hour. Each run gets its own UTC output directory.
 
+Each hourly run starts at 100 ms and uses `--auto` to adjust exposure
+between frames, aiming for five seconds between exposure starts. The
+maximum exposure is 4000 ms or the camera limit, whichever is lower.
+The job selects the Zyla's `16-bit (low noise & high well capacity)` gain
+by name. Keep the quotes around the gain in the cron command.
+
 At 2048 × 2048, the example's five-second cadence uses about 96 GB per
 night. Allow for the 5 GB reserve and plan storage for successive nights.
 The job never deletes earlier captures.
