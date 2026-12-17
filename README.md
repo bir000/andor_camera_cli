@@ -4,52 +4,69 @@ Command-line acquisition for an **Andor Zyla 4.2** using Andor SDK3.
 Install the SDK using the instructions below, then run `capture.py` from the
 repository root.
 
-Inputs:
+## Capturing
 
-- Gain mode
-- Exposure time
-- Number of exposures
-- Time between exposures
-
-Output:
-
-- Images in a directory named with the command invocation timestamp
-- One FITS image per frame with unsigned 16-bit camera counts and acquisition metadata
-
-## Capture example
+Run `python capture.py EXPOSURE GAIN INTERVAL [options]`. Exposure and interval
+are integer milliseconds. Interval must be at least 250 ms. Exposure must fit
+within the configured bounds (default 1 through 80% of interval, capped at
+2,000,000 ms). **Without a frame or duration limit runs continue
+until interrupted.** Ctrl+C and SIGTERM request a stop after the pending frame.
 
 ```bash
 source .venv/bin/activate
 python capture.py --list
-python capture.py --camera 0 --exposure-ms 10 --count 5 --interval-ms 1000
+python capture.py 10 keep 1000 --serial VSC-05869 --frames 5
+python capture.py 10 keep 500 --serial VSC-05869 --auto --target 1500 --sat-limit 3800 --duration 30
+python capture.py --header-guide
 ```
 
-Use the index printed by `--list`. Simulators are listed alongside physical
-cameras. Add `--gain 'EXACT MODE FROM --list'` to select a gain mode on cameras
-that support it; omit this option for the simulators. Without it, the current
-camera gain is retained and recorded when available.
+For unattended runs, replace `VSC-05869` with the exact serial shown by
+`--list` for your camera. If that serial is unavailable, capture exits
+with an error and saves no frames. Use `--camera N` for selection by SDK
+index instead. Omitting both options selects index 0, which can be a simulator.
 
-The example assumes sensible inputs: a valid camera index, positive exposure
-and frame count, and a finite nonnegative interval. Camera settings are passed
-directly to the SDK, which reports unsupported values.
+Gain accepts a zero-based
+index from that camera's `--list` output, an exact quoted mode name or `keep`
+for the current setting. Use `keep` on simulators.
 
-Images are saved under `captures/<invocation-timestamp>/frame_000001.fits`, etc.
-Use `--output PATH` to change the parent directory. The primary FITS header
-records the camera model (`INSTRUME`), serial number (`SERIAL`), frame number
-(`FRAMENO`), gain mode (`GAINMODE`) and configured exposure in seconds
-(`EXPTIME`, read back from the SDK). `DATE-RCV` is the UTC time the host
-received the frame. It does not measure the start of exposure.
+- `--mode auto` uses continuous capture at 250, 500 or 1000 ms for fixed
+  exposures. Explicit `continuous` requires those intervals and a
+  writable SDK frame rate. `scheduled` spaces single-frame start commands.
+  Processing can extend that interval.
+- `--auto` uses scheduled acquisition because continuous exposure latency
+  is unverified. Combining it with explicit continuous mode raises an error.
+  The controller samples every seventh row and column, targets the median
+  (`--target 30000`) and limits P99 (`--sat-limit 60000`). Set both below
+  4095 for 12-bit output or 2047 for 11-bit output.
+  The controller uses the camera's exposure readback and can adjust by
+  fractions of a millisecond. The effective range is the overlap between
+  the camera limits and `--min-exposure` through `--max-exposure`.
+  The initial exposure must fall within that range.
+- `--frames N` and `--duration S` stop at the first limit reached.
+  Only frames received before the duration deadline are saved. Writing
+  the last frame and stopping the camera can finish after the deadline.
+  `--reserve-gb` keeps a disk reserve (default 5 decimal GB).
+- `--cooler C` requires a cooling switch and either a writable Celsius
+  target or an exact match among the camera's temperature presets.
+  Capture starts without a cooling wait. Prior settings are restored on exit.
+- `--output` defaults to `data`. Each run creates a UTC timestamp directory
+  containing `frame_000001.fits` onwards and `capture.log`. Use `--log PATH`
+  to redirect the text log. The Andor FITS schema and directory layout are
+  retained. No Aurora CSV is generated.
 
-This example uses sequential, single-frame internal acquisitions. `--interval-ms`
-is a **minimum start-to-start interval**, not an idle gap: acquisition and disk
-writes can make it longer. It is not a precision triggering or high-speed
-streaming implementation. Timestamps come from the host, not the sensor.
-Astropy preserves unsigned counts using FITS `BZERO=32768` and `BSCALE=1`.
-To display a saved frame, run `python show.py path/to/frame_000001.fits`.
+Each FITS image stores unsigned counts with `BITPIX=16`. The integer
+`BITDEPTH` records the SDK's camera bit depth. When unavailable, it defaults
+to 12 for Mono12 and Mono12Packed or 16 for Mono16. `PIXFMT` records the
+encoding, `INTERVAL` the requested cadence in seconds, and `CCD-TEMP` the
+sensor temperature in Celsius when available.
 
-Ctrl+C stops acquisition and retains completed files. Failed runs return a
-nonzero exit code. Images are written to temporary `.fits.part` files before
-renaming them to `.fits`.
+When the SDK supports hardware timestamps, `CAMTICKS` records exposure
+start in camera ticks and `TICKFREQ` gives ticks per second. During continuous
+capture, the log warns if timestamps fail to advance or the gap exceeds
+1.5 times the requested interval. This can indicate a missed frame.
+Without hardware timestamps, sequential file numbers alone cannot detect gaps.
+Run `--header-guide` for field definitions and
+`python show.py path/to/frame_000001.fits` to view a frame.
 
 ## Linux installation
 
@@ -100,11 +117,6 @@ The installer places shared libraries in `/usr/local/lib`, installs USB device
 permission rules, and updates the dynamic linker cache. Documentation and
 examples are copied to `/opt/andor`.
 
-The local installer has been patched to ignore Windows `:Zone.Identifier`
-metadata files when selecting SDK libraries. If a freshly unpacked installer
-fails with `cp: cannot stat ... :Zone.Identifier`, use the patched installer
-for this SDK version.
-
 ### 3. Create the Python environment
 
 From the repository root:
@@ -152,7 +164,7 @@ cancellation and reacquisition. `capture.py` has also captured
 images from the physical camera. Gain selection remains unverified because
 the simulators expose no gain control.
 
-Run the FITS writer tests with:
+Run the acquisition and FITS tests without camera hardware using
 
 ```bash
 python -m unittest -v test_capture

@@ -1,4 +1,5 @@
 numpy
+astropy
 cffi
 Pillow
 matplotlib

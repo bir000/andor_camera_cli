@@ -1,12 +1,19 @@
 """Run with: python -m unittest -v test_capture"""
-import tempfile
+from contextlib import ExitStack, contextmanager, redirect_stderr, redirect_stdout
+from io import StringIO
 from pathlib import Path
+import signal
+import sys
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 from astropy.io import fits
 
-from capture import write_fits
+from capture import (StopRequest, adjust, arguments, capture, configure, cooling,
+                     main, selected_camera, write_fits)
 
 
 class FitsTests(unittest.TestCase):
@@ -32,6 +39,453 @@ class FitsTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 write_fits(path, np.array([[65536]], dtype=np.uint32), {})
             self.assertFalse(path.exists())
+
+    def test_partial_write_is_removed_on_failure(self):
+        def fail_after_header(output):
+            output.write(b'partial header')
+            raise OSError('disk full')
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'image.fits'
+            with patch.object(fits.PrimaryHDU, 'writeto', side_effect=fail_after_header):
+                with self.assertRaisesRegex(OSError, 'disk full'):
+                    write_fits(path, np.zeros((2, 2), dtype=np.uint16), {})
+            self.assertEqual(list(path.parent.iterdir()), [])
+
+
+class CliTests(unittest.TestCase):
+    def test_positional_defaults(self):
+        a = arguments(['10', '0', '500'])
+        self.assertEqual((a.mode, a.max_exposure, a.output), ('continuous', 400, Path('data')))
+        self.assertIsNone(a.frames)
+        self.assertEqual(arguments(['10', 'keep', '750']).mode, 'scheduled')
+
+    def test_list_without_capture_settings(self):
+        self.assertTrue(arguments(['--list']).list)
+
+    def test_serial_rejects_blank_or_conflicting_selector(self):
+        for options in (['--serial', ' '], ['--camera', '0', '--serial', 'TEST-1']):
+            with self.subTest(options=options), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                arguments(['10', 'keep', '250', *options])
+
+    def test_removed_options(self):
+        for flag in ('--exposure-ms', '--gain', '--interval-ms', '--count'):
+            with self.subTest(flag=flag), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                arguments(['10', 'keep', '500', flag, '1'])
+
+    def test_auto(self):
+        a = arguments('10 keep 250 --auto --target 1500 --sat-limit 3800 --frames 2'.split())
+        self.assertEqual(a.mode, 'scheduled')
+        self.assertEqual(adjust(a, np.zeros((8, 8)), 10, 4095), 12.5)
+        self.assertEqual(adjust(a, np.full((8, 8), 4095), 10, 4095), 5)
+
+    def test_invalid_arguments(self):
+        for cmd in ['', '10', '10 0', '10 0 249', '201 0 250', '10 -1 500', '10 keep 500 --duration nan',
+                    '10 keep 500 --frames 0', '10 keep 500 --reserve-gb -1', '10 keep 500 --auto --mode continuous',
+                    '10 keep 300 --mode continuous']:
+            with self.subTest(cmd=cmd), redirect_stderr(StringIO()), self.assertRaises(SystemExit):
+                arguments(cmd.split())
+
+    def test_guide(self):
+        with redirect_stdout(StringIO()) as out, self.assertRaises(SystemExit) as result:
+            arguments(['--header-guide'])
+        self.assertEqual(result.exception.code, 0)
+        self.assertIn('EXPTIME', out.getvalue())
+        self.assertIn('BITDEPTH', out.getvalue())
+
+    def test_restore_cooling_on_failure(self):
+        cam = SimpleNamespace(SensorCooling=False, TargetSensorTemperature=5)
+        with self.assertRaises(RuntimeError), cooling(cam, -10):
+            self.assertTrue(cam.SensorCooling)
+            self.assertEqual(cam.TargetSensorTemperature, -10)
+            raise RuntimeError()
+        self.assertFalse(cam.SensorCooling)
+        self.assertEqual(cam.TargetSensorTemperature, 5)
+
+    def test_enumerated_cooling_uses_exact_supported_target_and_restores(self):
+        cam = SimpleNamespace(SensorCooling=False, TemperatureControl='0°C',
+                              available_options_TemperatureControl=['0°C', '-10.0 C'])
+        with cooling(cam, -10):
+            self.assertTrue(cam.SensorCooling)
+            self.assertEqual(cam.TemperatureControl, '-10.0 C')
+        with self.assertRaisesRegex(ValueError, 'unsupported cooler target'), cooling(cam, -8):
+            self.fail('unsupported temperature accepted')
+        self.assertEqual(cam.TemperatureControl, '0°C')
+        self.assertFalse(cam.SensorCooling)
+
+
+class CameraSelectionTests(unittest.TestCase):
+    def setUp(self):
+        self.devices = [SimpleNamespace(CameraModel='Simulator', SerialNumber='SFT-1000'),
+                        SimpleNamespace(CameraModel='Zyla', SerialNumber='VSC-05869')]
+        self.opened = []
+        self.closed = []
+        self.sdk = SimpleNamespace(DeviceCount=len(self.devices), GetCamera=self.open_camera)
+
+    @contextmanager
+    def open_camera(self, index):
+        self.opened.append(index)
+        try:
+            yield self.devices[index]
+        finally:
+            self.closed.append(index)
+
+    def test_match_keeps_verified_camera_open_and_closes_others(self):
+        args = arguments('10 keep 250 --serial VSC-05869'.split())
+        with selected_camera(self.sdk, args) as cam:
+            self.assertIs(cam, self.devices[1])
+            self.assertEqual(self.closed, [0])
+        self.assertEqual(self.opened, [0, 1])
+        self.assertEqual(self.closed, [0, 1])
+
+    def test_missing_serial_never_falls_back_to_index(self):
+        args = arguments('10 keep 250 --serial VSC-0586'.split())
+        with self.assertRaisesRegex(ValueError, 'VSC-0586'), selected_camera(self.sdk, args):
+            self.fail('partial serial matched')
+        self.assertEqual(self.closed, [0, 1])
+
+    def test_explicit_index_opens_only_requested_device(self):
+        args = arguments('10 keep 250 --camera 1'.split())
+        with selected_camera(self.sdk, args) as cam:
+            self.assertIs(cam, self.devices[1])
+        self.assertEqual(self.opened, [1])
+
+    def test_busy_device_does_not_hide_target(self):
+        error = RuntimeError('AT_ERR_DEVICEINUSE')
+        error.err_code = 38
+        args = arguments('10 keep 250 --serial VSC-05869'.split())
+        with patch.object(self.sdk, 'GetCamera', side_effect=[error, self.open_camera(1)]), \
+                self.assertLogs(level='WARNING'), selected_camera(self.sdk, args) as cam:
+            self.assertIs(cam, self.devices[1])
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    sleep = advance
+
+
+class FakeCamera:
+    """Deliver numbered frames at camera time, independent of writer delays."""
+    CameraModel = 'Fake'
+    SerialNumber = 'TEST-1'
+    available_options_PixelEncoding = ['Mono16']
+    ImageSizeBytes = 8 * 8 * 2
+    min_ExposureTime = 0.001
+    max_ExposureTime = 1000.0
+
+    def __init__(self, clock):
+        self.clock = clock
+        self.buffers = 0
+        self.running = False
+        self.starts = []
+        self.exposures = []
+        self.cleanup = []
+        self.scene = None
+
+    def queue_buffer(self, size):
+        if size != self.ImageSizeBytes:
+            raise ValueError('incorrect buffer size')
+        self.buffers += 1
+
+    def AcquisitionStart(self):
+        if self.running or not self.buffers:
+            raise RuntimeError('invalid acquisition start')
+        self.running = True
+        self.starts.append(self.clock.now)
+        self.ready = self.clock.now + self.ExposureTime
+
+    def wait_buffer(self, timeout):
+        if not self.running or not self.buffers:
+            raise RuntimeError('no active acquisition or queued buffer')
+        delay = max(0, self.ready - self.clock.now)
+        if delay > timeout / 1000:
+            self.clock.advance(timeout / 1000)
+            raise TimeoutError('frame not ready')
+        self.clock.advance(delay)
+        if self.CycleMode == 'Continuous' and self.clock.now >= self.ready + self.buffers / self.FrameRate:
+            raise RuntimeError('camera buffer overflow')
+        self.buffers -= 1
+        if self.CycleMode == 'Continuous':
+            self.ready += 1 / self.FrameRate
+        self.exposures.append(self.ExposureTime)
+        value = self.scene(self.ExposureTime) if self.scene else len(self.exposures)
+        return SimpleNamespace(image=np.full((8, 8), value, dtype=np.uint16))
+
+    def AcquisitionStop(self):
+        self.cleanup.append('stop')
+        self.running = False
+
+    def flush(self):
+        self.cleanup.append('flush')
+        self.buffers = 0
+
+
+class CaptureTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.directory = Path(tmp.name)
+        self.clock = FakeClock()
+        self.cam = FakeCamera(self.clock)
+        self.stop = StopRequest()
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(patch('capture.time', self.clock))
+        self.disk = stack.enter_context(patch('capture.shutil.disk_usage'))
+        self.disk.return_value = SimpleNamespace(free=10**10)
+
+    def acquire(self, command):
+        args = arguments(command.split())
+        configure(self.cam, args)
+        capture(self.cam, args, self.directory, self.stop)
+
+    def frames(self):
+        return sorted(self.directory.glob('frame_*.fits'))
+
+    def test_scheduled_duration_stops_before_next_start(self):
+        self.acquire('10 keep 750 --duration 1 --frames 5')
+        self.assertEqual(self.cam.starts, [0, 0.75])
+        self.assertEqual(self.clock.now, 1)
+        self.assertEqual(self.cam.cleanup, ['stop', 'flush'] * 2)
+        self.assertEqual(len(self.frames()), 2)
+
+    def test_interrupt_during_scheduled_wait(self):
+        def interrupt(seconds):
+            self.clock.advance(seconds)
+            self.stop.request(signal.SIGINT, None)
+
+        with patch.object(self.clock, 'sleep', side_effect=interrupt):
+            self.acquire('10 keep 750 --frames 2')
+        self.assertEqual(self.cam.starts, [0])
+        self.assertLess(self.clock.now, 0.75)
+        self.assertEqual(len(self.frames()), 1)
+
+    def test_continuous_deadline_during_buffer_wait(self):
+        self.acquire('10 keep 1000 --duration 0.25 --frames 3')
+        self.assertEqual(len(self.frames()), 1)
+        self.assertLessEqual(self.clock.now, 0.25)
+        self.assertEqual(self.cam.cleanup, ['stop', 'flush'])
+
+    def test_deadline_before_first_scheduled_frame(self):
+        self.acquire('100 keep 750 --duration 0.025 --frames 1')
+        self.assertEqual(self.frames(), [])
+        self.assertEqual(self.cam.cleanup, ['stop', 'flush'])
+
+    def test_sdk_timeout_only_ends_run_at_deadline(self):
+        error = RuntimeError('AT_ERR_TIMEDOUT')
+        error.err_code = 13
+
+        def expire(timeout):
+            self.clock.advance(timeout / 1000)
+            raise error
+
+        with patch.object(self.cam, 'wait_buffer', side_effect=expire):
+            self.acquire('10 keep 250 --duration 0.125 --frames 1')
+            self.assertEqual(self.clock.now, 0.125)
+            with self.assertRaisesRegex(RuntimeError, 'AT_ERR_TIMEDOUT'):
+                self.acquire('10 keep 250 --duration 60 --frames 1')
+
+    def test_late_frame_returned_by_sdk_is_discarded(self):
+        def late_frame(timeout):
+            self.clock.advance(timeout / 1000 + 0.001)
+            return SimpleNamespace(image=np.zeros((8, 8), dtype=np.uint16))
+
+        with patch.object(self.cam, 'wait_buffer', side_effect=late_frame):
+            self.acquire('10 keep 250 --duration 0.1 --frames 1')
+        self.assertEqual(self.frames(), [])
+
+    def test_camera_depth_is_independent_of_fits_storage(self):
+        for encoding, reported, expected in [('Mono16', None, 16), ('Mono12', None, 12),
+                                             ('Mono12Packed', None, 12), ('Mono12', '11 Bit', 11),
+                                             ('Mono16', '12-bit', 12)]:
+            with self.subTest(encoding=encoding, reported=reported):
+                self.cam.available_options_PixelEncoding = [encoding]
+                self.cam.BitDepth = reported
+                self.acquire('10 keep 250 --frames 1')
+                header = fits.getheader(self.frames()[0])
+                self.assertEqual(header['BITDEPTH'], expected)
+                self.assertEqual(header['BITPIX'], 16)
+                self.assertEqual(header['PIXFMT'], encoding)
+
+    def test_hardware_timestamp_gap_and_metadata_restoration(self):
+        self.cam.TimestampClockFrequency = 1000
+        self.cam.MetadataEnable = False
+        self.cam.MetadataTimestamp = False
+        self.cam.MetadataFrameInfo = False
+        self.cam.SensorTemperature = -9.5
+        ticks = iter([0, 250, 750])
+        wait_buffer = self.cam.wait_buffer
+
+        def timestamped_frame(timeout):
+            self.assertTrue(self.cam.MetadataEnable and self.cam.MetadataTimestamp)
+            frame = wait_buffer(timeout)
+            frame.metadata = SimpleNamespace(timestamp=next(ticks))
+            return frame
+
+        with patch.object(self.cam, 'wait_buffer', side_effect=timestamped_frame), self.assertLogs(level='WARNING') as logs:
+            self.acquire('10 keep 250 --frames 3')
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn('gap before frame 3', logs.output[0])
+        header = fits.getheader(self.frames()[-1])
+        self.assertEqual(header['CAMTICKS'], 750)
+        self.assertEqual(header['TICKFREQ'], 1000)
+        self.assertEqual(header['INTERVAL'], 0.25)
+        self.assertEqual(header['CCD-TEMP'], -9.5)
+        self.assertFalse(self.cam.MetadataEnable)
+        self.assertFalse(self.cam.MetadataTimestamp)
+
+    def test_incomplete_metadata_support_does_not_prevent_capture(self):
+        self.cam.TimestampClockFrequency = 1000
+        self.cam.MetadataEnable = False
+        with self.assertLogs(level='WARNING'):
+            self.acquire('10 keep 250 --frames 1')
+        self.assertFalse(self.cam.MetadataEnable)
+        self.assertNotIn('CAMTICKS', fits.getheader(self.frames()[0]))
+
+    def test_wait_failure_stops_and_flushes_in_both_modes(self):
+        for mode in ('continuous', 'scheduled'):
+            with self.subTest(mode=mode):
+                self.cam.cleanup.clear()
+                with patch.object(self.cam, 'wait_buffer', side_effect=TimeoutError('SDK timeout')):
+                    with self.assertRaisesRegex(TimeoutError, 'SDK timeout'):
+                        self.acquire(f'10 keep 250 --frames 1 --mode {mode}')
+                self.assertEqual(self.cam.cleanup, ['stop', 'flush'])
+                self.assertEqual(self.frames(), [])
+
+    def test_flush_even_if_stop_fails(self):
+        with patch.object(self.cam, 'AcquisitionStop', side_effect=RuntimeError('stop failed')):
+            with self.assertRaisesRegex(RuntimeError, 'stop failed'):
+                self.acquire('10 keep 250 --frames 1')
+        self.assertEqual(self.cam.cleanup, ['flush'])
+
+    def test_disk_reserve_exhausted_mid_stream(self):
+        self.disk.side_effect = [SimpleNamespace(free=10**10), SimpleNamespace(free=5 * 10**9)]
+        with self.assertRaisesRegex(RuntimeError, 'disk reserve'):
+            self.acquire('10 keep 250 --frames 2 --reserve-gb 5')
+        self.assertEqual(len(self.frames()), 1)
+        self.assertEqual(len(self.cam.exposures), 1)
+        self.assertEqual(self.cam.cleanup, ['stop', 'flush'])
+
+    def test_write_error_stops_stream_and_preserves_prior_frame(self):
+        def write_once(path, pixels, metadata):
+            if metadata['FRAMENO'] == 2:
+                raise OSError('write failed')
+            write_fits(path, pixels, metadata)
+
+        with patch('capture.write_fits', side_effect=write_once):
+            with self.assertRaisesRegex(OSError, 'write failed'):
+                self.acquire('10 keep 250 --frames 3')
+        self.assertEqual(self.cam.cleanup, ['stop', 'flush'])
+        self.assertEqual(len(self.frames()), 1)
+        np.testing.assert_array_equal(fits.getdata(self.frames()[0]), 1)
+
+    def test_continuous_catches_up_after_slow_write(self):
+        def slow_first_write(path, pixels, metadata):
+            if metadata['FRAMENO'] == 1:
+                self.clock.advance(0.6)  # Two more frames arrive during this write.
+            write_fits(path, pixels, metadata)
+
+        with patch('capture.write_fits', side_effect=slow_first_write):
+            self.acquire('10 keep 250 --frames 6')
+        self.assertEqual(self.cam.starts, [0])
+        self.assertAlmostEqual(self.clock.now, 1.26)
+        self.assertEqual(len(self.frames()), 6)
+        for number, path in enumerate(self.frames(), 1):
+            pixels, header = fits.getdata(path, header=True)
+            self.assertEqual(header['FRAMENO'], number)
+            np.testing.assert_array_equal(pixels, number)
+
+    def test_auto_converges_and_records_actual_exposure(self):
+        self.cam.scene = lambda seconds: round(seconds * 1_500_000)
+        self.acquire('10 keep 250 --auto --frames 8')
+        self.assertEqual(len(self.frames()), 8)
+        for seconds in self.cam.exposures[-3:]:
+            self.assertAlmostEqual(seconds, 0.020, delta=0.002)
+        for path, seconds in zip(self.frames(), self.cam.exposures):
+            self.assertAlmostEqual(fits.getheader(path)['EXPTIME'], seconds)
+
+    def test_auto_uses_camera_readback_after_quantization(self):
+        start = self.cam.AcquisitionStart
+
+        def quantized_start():
+            if not self.cam.starts:
+                self.cam.ExposureTime = 0.0096
+            start()
+
+        with patch.object(self.cam, 'AcquisitionStart', side_effect=quantized_start):
+            self.acquire('10 keep 250 --auto --frames 2')
+        self.assertAlmostEqual(fits.getheader(self.frames()[0])['EXPTIME'], 0.0096)
+        self.assertAlmostEqual(self.cam.exposures[1], 0.0096 * 1.25)
+
+    def test_invalid_exposure_rejected_before_acquisition(self):
+        self.cam.min_ExposureTime = 0.015
+        with self.assertRaisesRegex(ValueError, 'initial exposure'):
+            self.acquire('10 keep 250 --frames 1')
+        with self.assertRaisesRegex(ValueError, 'overlap'):
+            self.acquire('10 keep 250 --max-exposure 12 --frames 1')
+        self.assertEqual(self.cam.starts, [])
+
+    def test_auto_respects_camera_maximum(self):
+        self.cam.max_ExposureTime = 0.011
+        self.cam.scene = lambda seconds: 0
+        self.acquire('10 keep 250 --auto --frames 3')
+        self.assertLessEqual(max(self.cam.exposures), self.cam.max_ExposureTime)
+        self.assertEqual(len(self.frames()), 3)
+
+    def test_auto_respects_camera_minimum(self):
+        self.cam.min_ExposureTime = 0.008
+        self.cam.scene = lambda seconds: 65535
+        self.acquire('10 keep 250 --auto --frames 3')
+        self.assertGreaterEqual(min(self.cam.exposures), self.cam.min_ExposureTime)
+        self.assertEqual(len(self.frames()), 3)
+
+    def test_auto_settles_with_stable_light_between_integer_steps(self):
+        self.cam.scene = lambda seconds: round(seconds * 1_000_000)
+        self.acquire('1 keep 500 --auto --target 1500 --sat-limit 3800 --frames 12')
+        self.assertEqual(len(set(self.cam.exposures[-4:])), 1, self.cam.exposures)
+        self.assertAlmostEqual(self.cam.exposures[-1], 0.0015)
+
+    def test_sigterm_finishes_pending_frame_and_allows_reopening(self):
+        handlers = {}
+        closed = []
+
+        @contextmanager
+        def open_camera(index):
+            self.assertFalse(self.cam.running)
+            self.assertEqual(self.cam.buffers, 0)
+            try:
+                yield self.cam
+            finally:
+                closed.append(index)
+
+        def interrupt(timeout):
+            handlers[signal.SIGTERM](signal.SIGTERM, None)
+            return wait_buffer(timeout)
+
+        wait_buffer = self.cam.wait_buffer
+        sdk = SimpleNamespace(GetCamera=open_camera)
+        module = SimpleNamespace(AndorSDK3=lambda: sdk)
+        argv = ['capture.py', '10', 'keep', '250', '--output', str(self.directory)]
+        with patch.dict(sys.modules, pyAndorSDK3=module), patch('capture.logging'), \
+                patch('capture.signal.signal', side_effect=handlers.__setitem__):
+            with patch.object(self.cam, 'wait_buffer', side_effect=interrupt), \
+                    patch.object(sys, 'argv', argv + ['--frames', '3']):
+                main()
+            self.assertEqual(closed, [0])
+            self.assertEqual(len(self.cam.exposures), 1)
+            with patch.object(sys, 'argv', argv + ['--frames', '1']):
+                main()
+        self.assertEqual(closed, [0, 0])
+        self.assertEqual(self.cam.cleanup, ['stop', 'flush'] * 2)
+        self.assertEqual(len(list(self.directory.glob('*/frame_000001.fits'))), 2)
 
 
 if __name__ == '__main__':

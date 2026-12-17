@@ -6,6 +6,7 @@
 
 # Camera output and partial writes
 /captures/
+/data/
 *.fits
 *.fits.part
 *.pgm
