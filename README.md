@@ -68,6 +68,41 @@ Without hardware timestamps, sequential file numbers alone cannot detect gaps.
 Run `--header-guide` for field definitions and
 `python show.py path/to/frame_000001.fits` to view a frame.
 
+## Live view for focusing
+
+From a graphical desktop, install the optional OpenCV package in the same
+virtual environment and add `--live` to your capture command.
+
+```bash
+python -m pip install opencv-python
+python capture.py 100 keep 250 --serial VSC-05869 --live
+```
+
+Replace the serial with yours from `--list`. Click a star and press `+` to
+zoom in. Adjust the lens until the star looks smallest. Press `H` to check
+for clipping. If the core is red, try a shorter exposure. Press `Q` to
+release the camera, then repeat the command without `--live` to record.
+
+| Control | Action |
+|---|---|
+| Left click | Select the zoom center, or recenter while zoomed |
+| `+` / `-` | Zoom from 1× to 16× in powers of two |
+| `1` | Reset to the full frame and clear the selection |
+| `A` | Switch between automatic contrast and the full camera range |
+| `H` | Highlight pixels at the camera's digital maximum in red |
+| `I` | Toggle exposure, frame rate, bit depth, temperature when available, zoom, peak ADU and selection marker |
+| Space | Freeze or resume the display |
+| `Q`, Esc or close window | Exit live view |
+
+Automatic contrast maps the visible region's 1st and 99.9th percentiles
+to black and white. Zoom, contrast and highlighting affect only the preview.
+The camera keeps acquiring while the display is frozen. The usual cadence,
+`--auto`, `--frames`, `--duration` and cooling settings still apply.
+
+Live view skips disk reserve checks and creates no run directory or FITS
+files. Logging goes to the terminal unless you also specify `--log PATH`.
+Recording and `--list` work without OpenCV.
+
 ## Linux installation
 
 Use the Andor Linux SDK appropriate for the camera and host architecture. The

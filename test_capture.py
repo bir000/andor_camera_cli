@@ -14,6 +14,7 @@ from astropy.io import fits
 
 from capture import (StopRequest, adjust, arguments, capture, configure, cooling,
                      main, selected_camera, write_fits)
+from preview import LiveView, crop_bounds, grayscale
 
 
 class FitsTests(unittest.TestCase):
@@ -159,6 +160,81 @@ class CameraSelectionTests(unittest.TestCase):
             self.assertIs(cam, self.devices[1])
 
 
+class PreviewTests(unittest.TestCase):
+    def test_stretch_preserves_raw_counts_and_maps_sensor_range(self):
+        for depth in (12, 16):
+            full = (1 << depth) - 1
+            pixels = np.array([[0, full // 2, full]], dtype=np.uint16)
+            original = pixels.copy()
+            result = grayscale(pixels, depth, False)
+            self.assertEqual(result.dtype, np.uint8)
+            np.testing.assert_array_equal(result, [[0, 127, 255]])
+            dark = np.array([[100, 110, 120]], dtype=np.uint16)
+            self.assertEqual(grayscale(dark, depth, True).tolist()[0][::2], [0, 255])
+            np.testing.assert_array_equal(dark, [[100, 110, 120]])
+            np.testing.assert_array_equal(pixels, original)
+
+    def test_stretch_flat_and_sparse_images(self):
+        image = np.zeros((100, 100), dtype=np.uint16)
+        np.testing.assert_array_equal(grayscale(image, 16, True), 0)
+        image[0, 0] = 400
+        stretched = grayscale(image, 16, True)
+        self.assertEqual(stretched[0, 0], 255)
+        self.assertEqual(np.count_nonzero(stretched), 1)
+
+    def test_zoom_bounds_at_edges(self):
+        self.assertEqual(crop_bounds((80, 120), None, 2), (30, 20, 60, 40))
+        self.assertEqual(crop_bounds((80, 120), (0, 0), 4), (0, 0, 30, 20))
+        self.assertEqual(crop_bounds((80, 120), (119, 79), 4), (90, 60, 30, 20))
+        self.assertEqual(crop_bounds((8, 8), (7, 7), 16), (7, 7, 1, 1))
+
+    def test_controls_operate_while_display_is_frozen(self):
+        with patch.dict(sys.modules, cv2=SimpleNamespace(EVENT_LBUTTONDOWN=1,
+                        getWindowProperty=lambda *args: 1, WND_PROP_VISIBLE=4)), \
+                patch.dict('os.environ', DISPLAY=':0'), patch.object(LiveView, 'draw'):
+            view = LiveView()
+            first = np.zeros((200, 300), dtype=np.uint16)
+            view.show(first, .01, 16, None)
+            view.bounds = (75, 50, 150, 100)
+            view.size = (600, 400)
+            view.click(1, 100, 200, 0, None)
+            self.assertEqual(view.center, (100, 100))
+            keys = iter(' +ahi1 q')
+            view.cv.waitKey = lambda ms: ord(next(keys))
+            for _ in range(5):
+                self.assertTrue(view.poll())
+            view.show(first + 1, .01, 16, None)
+            self.assertIs(view.pixels, first)
+            self.assertEqual(view.zoom, 2)
+            self.assertFalse(view.stretch)
+            self.assertTrue(view.highlight)
+            self.assertFalse(view.info)
+            view.poll()
+            self.assertEqual(view.zoom, 1)
+            self.assertIsNone(view.center)
+            view.poll()
+            view.show(first + 1, .01, 16, None)
+            np.testing.assert_array_equal(view.pixels, 1)
+            self.assertFalse(view.poll())
+
+    def test_opencv_render_highlights_clipping_without_modifying_raw_image(self):
+        try:
+            import cv2
+        except ImportError:
+            self.skipTest('optional OpenCV package unavailable')
+        pixels = np.full((1024, 1024), 500, dtype=np.uint16)
+        pixels[500, 500] = 4095
+        original = pixels.copy()
+        with patch.dict('os.environ', DISPLAY=':0'), patch.object(cv2, 'imshow') as show:
+            view = LiveView()
+            view.highlight = True
+            view.show(pixels, .1, 12, -10)
+            image = show.call_args.args[1]
+            np.testing.assert_array_equal(image[500, 500], [0, 0, 255])
+            self.assertEqual(image.dtype, np.uint8)
+            np.testing.assert_array_equal(original, pixels)
+
+
 class FakeClock:
     def __init__(self):
         self.now = 0.0
@@ -249,6 +325,48 @@ class CaptureTests(unittest.TestCase):
 
     def frames(self):
         return sorted(self.directory.glob('frame_*.fits'))
+
+    def test_live_cli_no_output_or_disk_check(self):
+        @contextmanager
+        def camera(index):
+            yield self.cam
+
+        sdk = SimpleNamespace(GetCamera=camera)
+        module = SimpleNamespace(AndorSDK3=lambda: sdk)
+        output = self.directory / 'unused'
+        argv = ['capture.py', '10', 'keep', '250', '--live', '--frames', '3', '--output', str(output)]
+        with patch.dict(sys.modules, pyAndorSDK3=module), patch.object(sys, 'argv', argv), \
+                patch('capture.signal.signal'), patch('preview.LiveView') as window:
+            preview = window.return_value.__enter__.return_value
+            main()
+            self.assertEqual(preview.show.call_count, 3)
+            window.return_value.__exit__.assert_called_once()
+        self.disk.assert_not_called()
+        self.assertEqual(list(self.directory.iterdir()), [])
+        self.assertEqual(self.cam.cleanup, ['stop', 'flush'])
+        self.acquire('10 keep 250 --frames 1')
+        self.assertEqual(len(self.frames()), 1)
+
+    def test_live_auto_exposure_and_duration(self):
+        with patch('preview.LiveView') as window:
+            self.acquire('10 keep 250 --live --auto --duration 0.4')
+            self.assertEqual(window.return_value.__enter__.return_value.show.call_count, 2)
+        self.assertEqual(self.cam.exposures, [0.01, 0.0125])
+        self.assertEqual(self.frames(), [])
+        self.disk.assert_not_called()
+
+    def test_live_close_during_exposure_or_scheduled_wait(self):
+        with patch('preview.LiveView') as window:
+            preview = window.return_value.__enter__.return_value
+            preview.poll.return_value = False
+            self.acquire('200 keep 250 --live --frames 2')
+            preview.show.assert_not_called()
+            self.assertLess(self.clock.now, 0.2)
+            preview.poll.side_effect = [True, False]
+            self.acquire('10 keep 750 --live --frames 2')
+            preview.show.assert_called_once()
+        self.assertEqual(self.cam.cleanup, ['stop', 'flush'] * 2)
+        self.assertEqual(self.frames(), [])
 
     def test_scheduled_duration_stops_before_next_start(self):
         self.acquire('10 keep 750 --duration 1 --frames 5')

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Minimal SDK3 capture example: raw camera counts in 16-bit FITS files."""
+"""Record Andor SDK3 frames as 16-bit FITS files or preview them for focusing."""
 
 import argparse
 from contextlib import contextmanager, ExitStack
@@ -65,7 +65,8 @@ def arguments(argv=None):
     p.add_argument('--sat-limit', type=int, default=60000, help='P99 ceiling in ADU (60000)')
     p.add_argument('--min-exposure', type=int, default=1, help='minimum ms (1)')
     p.add_argument('--max-exposure', type=int, help='maximum ms (80%% of interval)')
-    p.add_argument('--frames', type=int, help='saved frame limit')
+    p.add_argument('--live', action='store_true', help='OpenCV focusing preview without recording (Q or Esc to exit)')
+    p.add_argument('--frames', type=int, help='frame limit, including acquisitions while preview is frozen')
     p.add_argument('--duration', type=float, help='seconds excluding setup')
     p.add_argument('--output', type=Path, default=Path('data'), help='parent directory (default data)')
     p.add_argument('--log', type=Path, help='text log path')
@@ -221,23 +222,28 @@ def configure(cam, a):
             raise ValueError('camera could not set requested continuous rate')
 
 
-def wait_for_frame(cam, timeout_ms, deadline):
-    """Return None at the run deadline. Propagate independent camera failures."""
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        return None
-    limited = remaining <= timeout_ms / 1000
-    if limited:
-        timeout_ms = math.ceil(remaining * 1000)
-    try:
-        frame = cam.wait_buffer(timeout_ms)
-    except Exception as exc:
-        # SDK3 CameraException.err_code is the IntEnum AT_ERR_TIMEDOUT (13).
-        timed_out = isinstance(exc, TimeoutError) or getattr(exc, 'err_code', None) == 13
-        if limited and timed_out and time.monotonic() >= deadline:
+def wait_for_frame(cam, timeout_ms, deadline, poll=None):
+    """Only preview splits a long SDK wait to service the window event loop."""
+    end = min(deadline, time.monotonic() + timeout_ms / 1000)
+    while True:
+        remaining = end - time.monotonic()
+        if remaining <= 0:
             return None
-        raise
-    return frame if time.monotonic() < deadline else None
+        partial = poll is not None and remaining > 0.05
+        try:
+            frame = cam.wait_buffer(50 if partial else math.ceil(remaining * 1000))
+        except Exception as exc:
+            # SDK3 CameraException.err_code is the IntEnum AT_ERR_TIMEDOUT (13).
+            if not isinstance(exc, TimeoutError) and getattr(exc, 'err_code', None) != 13:
+                raise
+            if partial and not poll():
+                return None
+            if partial and time.monotonic() < end:
+                continue
+            if end == deadline and time.monotonic() >= deadline:
+                return None
+            raise
+        return frame if time.monotonic() < deadline else None
 
 
 @contextmanager
@@ -275,30 +281,37 @@ def capture(cam, a, directory, stop):
                     PIXFMT=cam.PixelEncoding, INTERVAL=(a.interval / 1000, 'Requested cadence in seconds'),
                     GAINMODE=getattr(cam, 'SimplePreAmpGainControl', 'unavailable'),
                     ACQMODE=a.mode, AUTOEXP=a.auto)
-    saved = 0
+    count = 0
     previous_ticks = None
-    with camera_timestamps(cam) as frequency, ExitStack() as stream:
-        required = a.reserve_gb * 1e9 + 2 * cam.ImageSizeBytes + 16384
+    with ExitStack() as stream:
+        preview = None
+        if a.live:
+            from preview import LiveView
+            preview = stream.enter_context(LiveView())
+        frequency = stream.enter_context(camera_timestamps(cam))
+        if not preview:
+            required = a.reserve_gb * 1e9 + 2 * cam.ImageSizeBytes + 16384
         due = time.monotonic()
         deadline = due + (a.duration or math.inf)
-        while not stop.is_set() and (a.frames is None or saved < a.frames):
+        poll = preview.poll if preview else None
+        while not stop.is_set() and (a.frames is None or count < a.frames):
             if not continuous:
-                stop.wait(max(0, min(due, deadline) - time.monotonic()))
+                stop.wait(max(0, min(due, deadline) - time.monotonic()), poll)
             if stop.is_set() or time.monotonic() >= deadline:
                 break
-            if shutil.disk_usage(directory).free < required:
+            if not preview and shutil.disk_usage(directory).free < required:
                 raise RuntimeError('disk reserve reached')
-            if continuous and not saved:
+            if continuous and not count:
                 stream.enter_context(acquiring(cam, 4))
             with ExitStack() as single:
                 if not continuous:
-                    if saved and a.auto:
+                    if count and a.auto:
                         cam.ExposureTime = exposure / 1000
                     started = single.enter_context(acquiring(cam, 1))
                     due = started + a.interval / 1000
                 actual = float(cam.ExposureTime)
                 timeout_ms = math.ceil(actual * 1000 + (a.interval if continuous else 0) + 10000)
-                acq = wait_for_frame(cam, timeout_ms, deadline)
+                acq = wait_for_frame(cam, timeout_ms, deadline, poll)
                 if acq is None:
                     break
                 received = utc_now().removesuffix('+00:00')
@@ -310,21 +323,25 @@ def capture(cam, a, directory, stop):
                         gap_ms = (ticks - previous_ticks) * 1000 / frequency
                         if gap_ms <= 0 or gap_ms > 1.5 * a.interval:
                             logging.warning('Camera timestamp gap before frame %d: %g ms (expected %d ms)',
-                                            saved + 1, gap_ms, a.interval)
+                                            count + 1, gap_ms, a.interval)
                     previous_ticks = ticks
                 if continuous:
                     cam.queue_buffer(cam.ImageSizeBytes)
             temperature = optional_feature(cam, 'SensorTemperature')
-            if temperature is not None and math.isfinite(temperature):
-                metadata['CCD-TEMP'] = (temperature, 'Sensor temperature in Celsius')
+            count += 1
+            if preview:
+                preview.show(pixels, actual, depth, temperature)
+                if not preview.poll():
+                    break
             else:
-                metadata.pop('CCD-TEMP', None)
-            path = directory / f'frame_{saved + 1:06d}.fits'
-            write_fits(path, pixels, {**metadata, 'FRAMENO': saved + 1,
-                                      'EXPTIME': (actual, 'Configured exposure in seconds'),
-                                      'DATE-RCV': (received, 'Host receipt time UTC')})
-            saved += 1
-            logging.info('Saved %s (%.6g ms)', path, actual * 1000)
+                frame = {**metadata, 'FRAMENO': count,
+                         'EXPTIME': (actual, 'Configured exposure in seconds'),
+                         'DATE-RCV': (received, 'Host receipt time UTC')}
+                if temperature is not None and math.isfinite(temperature):
+                    frame['CCD-TEMP'] = (temperature, 'Sensor temperature in Celsius')
+                path = directory / f'frame_{count:06d}.fits'
+                write_fits(path, pixels, frame)
+                logging.info('Saved %s (%.6g ms)', path, actual * 1000)
             if a.auto:
                 exposure = adjust(a, pixels, actual * 1000, ceiling)
 
@@ -339,13 +356,16 @@ class StopRequest:
     def is_set(self):
         return self.requested
 
-    def wait(self, seconds):
+    def wait(self, seconds, poll=None):
         end = time.monotonic() + seconds
         while not self.requested:
             remaining = end - time.monotonic()
             if remaining <= 0:
                 break
-            time.sleep(min(remaining, 0.1))
+            if poll and not poll():
+                self.requested = True
+                break
+            time.sleep(min(remaining, 0.05 if poll else 0.1))
 
 
 @contextmanager
@@ -384,15 +404,19 @@ def main():
                     print(f'  {i}: {mode}')
         return
 
-    directory = a.output / utc_now().replace(':', '-').replace('+00-00', 'Z')
-    directory.mkdir(parents=True)
+    directory = None
     handlers = [logging.StreamHandler()]
-    handlers.append(logging.FileHandler(a.log or directory / 'capture.log'))
+    if not a.live:
+        directory = a.output / utc_now().replace(':', '-').replace('+00-00', 'Z')
+        directory.mkdir(parents=True)
+        handlers.append(logging.FileHandler(a.log or directory / 'capture.log'))
+    elif a.log:
+        handlers.append(logging.FileHandler(a.log))
     logging.basicConfig(level=logging.INFO, handlers=handlers)
     stop = StopRequest()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, stop.request)
-    logging.info('Output %s, mode %s', directory, a.mode)
+    logging.info('Output %s, mode %s', directory or 'live preview only', a.mode)
     try:
         with selected_camera(sdk, a) as cam:
             configure(cam, a)
